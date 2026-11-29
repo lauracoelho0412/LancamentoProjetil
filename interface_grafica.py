@@ -1,10 +1,12 @@
+# interface_grafica.py
+# Versão Streamlit da interface gráfica, com animação do projétil.
 
 import time
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.widgets import Slider, Button
-from matplotlib.animation import FuncAnimation
+import pandas as pd
+import streamlit as st
 
 from fisica import calcular_resultados, calcular_trajetoria, entrada_valida
 
@@ -14,394 +16,321 @@ from fisica import calcular_resultados, calcular_trajetoria, entrada_valida
 # ---------------------------------------------------------------------------
 
 CORES_LANCAMENTOS = ["crimson", "darkorange", "seagreen", "purple", "teal", "goldenrod"]
-COLUNAS_TABELA = ["#", "v0 (m/s)", "θ (°)", "y0 (m)", "g (m/s²)", "R (m)", "ymax (m)", "tvoo (s)"]
-COR_DESABILITADO = "lightgray"
-MAX_SOBREPOSTOS = 2  # número máximo de lançamentos comparados ao mesmo tempo
+MAX_SOBREPOSTOS = 2
+FPS_ALVO = 30           # frames por segundo da animação
+DURACAO_MAXIMA_ANIM = 6.0  # segundos — limita animações muito longas
 
 
 # ---------------------------------------------------------------------------
-# FUNÇÕES DA INTERFACE GRÁFICA
+# ESTADO DA SESSÃO
 # ---------------------------------------------------------------------------
 
-def criar_figura(v0_init, theta_init, y0_init, g_init):
-    """Cria a figura, eixos, sliders e botões. Retorna um dicionário com
-    todas as referências necessárias para as demais funções da interface."""
+def _inicializar_estado(v0_init, theta_init, y0_init, g_init):
+    ss = st.session_state
+    ss.setdefault("lancamentos", [])
+    ss.setdefault("modo_sobreposicao", False)
+    ss.setdefault("ultimo_lancamento_normal", None)
+    ss.setdefault("v0", v0_init)
+    ss.setdefault("theta", theta_init)
+    ss.setdefault("y0", y0_init)
+    ss.setdefault("g", g_init)
 
-    fig = plt.figure(figsize=(12, 7))
 
-    # Gráfico principal (à esquerda) + painel de tabela comparativa (à direita)
-    ax = fig.add_axes([0.08, 0.42, 0.56, 0.52])
-    ax_tabela = fig.add_axes([0.68, 0.42, 0.29, 0.52])
-    ax_tabela.axis("off")
+def _reiniciar_comparacao():
+    ss = st.session_state
+    ss["lancamentos"] = []
+    ss["ultimo_lancamento_normal"] = None
+    ss["modo_sobreposicao"] = False
 
-    # Linha da trajetória (curva "prévia", atualizada a cada mudança de slider)
-    linha_trajetoria, = ax.plot([], [], lw=2, color="steelblue", label="Trajetória")
 
-    # Ponto animado (projétil), usado pelo botão "Lançar" fora do modo sobreposição
-    ponto_projetil, = ax.plot([], [], "o", color="steelblue", markersize=8)
+# ---------------------------------------------------------------------------
+# DESENHO DO GRÁFICO
+# ---------------------------------------------------------------------------
+
+def _desenhar_grafico(ponto_animado=None, lancamento_ativo=None):
+    """Constrói a figura. Se `ponto_animado` for (x, y), desenha o projétil
+    nessa posição. Se `lancamento_ativo` for fornecido (dict com x, y, cor),
+    desenha essa trajetória como se fosse um lançamento persistido."""
+    ss = st.session_state
+
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+
+    # --- Lançamentos persistidos ---
+    for entrada in ss["lancamentos"]:
+        ax.plot(entrada["x"], entrada["y"], lw=2, color=entrada["cor"], alpha=0.9)
+
+    # --- Lançamento ativo (durante a animação) ---
+    if lancamento_ativo is not None:
+        ax.plot(lancamento_ativo["x"], lancamento_ativo["y"],
+                lw=2, color=lancamento_ativo["cor"], alpha=0.6, linestyle=":")
+
+    # --- Curva de prévia (configuração atual) ---
+    v0, theta, y0, g = ss["v0"], ss["theta"], ss["y0"], ss["g"]
+    valido, _ = entrada_valida(v0, theta, y0, g)
+    x_prev = y_prev = None
+    if valido:
+        x_prev, y_prev, _ = calcular_trajetoria(v0, theta, y0, g)
+        cor_previa = "gray" if ss["modo_sobreposicao"] else "steelblue"
+        estilo = "--" if ss["modo_sobreposicao"] else "-"
+        ax.plot(x_prev, y_prev, lw=2, color=cor_previa, linestyle=estilo,
+                label="Prévia" if ss["modo_sobreposicao"] else "Trajetória")
+
+    # --- Ponto animado ---
+    if ponto_animado is not None:
+        ax.plot([ponto_animado[0]], [ponto_animado[1]], "o",
+                color=lancamento_ativo["cor"] if lancamento_ativo else "steelblue",
+                markersize=10, zorder=5)
 
     ax.set_xlabel("Distância horizontal x (m)")
     ax.set_ylabel("Altura y (m)")
     ax.set_title("Lançamento de Projétil - Trajetória")
     ax.grid(True, alpha=0.3)
-    ax.set_aspect("equal", adjustable="datalim")  # evita trajetória distorcida
 
-    # Caixa de texto com os resultados numéricos (R, y_max, t_voo) do estado atual
-    texto_resultados = ax.text(
-        0.02, 0.98, "", transform=ax.transAxes, va="top", ha="left",
-        fontsize=10, bbox=dict(boxstyle="round", facecolor="white", alpha=0.8)
-    )
+    # --- Escala comum no modo sobreposição ---
+    xs_all, ys_all = [], []
+    for e in ss["lancamentos"]:
+        xs_all.append(e["x"]); ys_all.append(e["y"])
+    if lancamento_ativo is not None:
+        xs_all.append(lancamento_ativo["x"]); ys_all.append(lancamento_ativo["y"])
+    if x_prev is not None:
+        xs_all.append(x_prev); ys_all.append(y_prev)
 
-    # Caixa de aviso para entradas inválidas
-    texto_erro = fig.text(0.5, 0.02, "", ha="center", color="red", fontsize=10)
+    if xs_all:
+        xs = np.concatenate(xs_all); ys = np.concatenate(ys_all)
+        ax.set_xlim(0, max(xs.max() * 1.1, 1))
+        ax.set_ylim(0, max(ys.max() * 1.2, 1))
 
-    # --- Sliders ---
-    eixo_v0 = plt.axes([0.15, 0.30, 0.65, 0.03])
-    eixo_theta = plt.axes([0.15, 0.25, 0.65, 0.03])
-    eixo_y0 = plt.axes([0.15, 0.20, 0.65, 0.03])
-    eixo_g = plt.axes([0.15, 0.15, 0.65, 0.03])
-
-    slider_v0 = Slider(eixo_v0, "v0 (m/s)", 5, 150, valinit=v0_init)
-    slider_theta = Slider(eixo_theta, "θ (graus)", 1, 89, valinit=theta_init)
-    slider_y0 = Slider(eixo_y0, "y0 (m)", 0, 50, valinit=y0_init)
-    slider_g = Slider(eixo_g, "g (m/s²)", 1.6, 24.8, valinit=g_init)
-
-    todos_sliders = [slider_v0, slider_theta, slider_y0, slider_g]
-    cores_originais = [s.poly.get_facecolor() for s in todos_sliders]
-
-    # --- Botões "Lançar" / "Sobrepor" ---
-    eixo_botao_lancar = plt.axes([0.22, 0.05, 0.25, 0.05])
-    eixo_botao_sobrepor = plt.axes([0.50, 0.05, 0.25, 0.05])
-
-    botao_lancar = Button(eixo_botao_lancar, "Lançar")
-    botao_sobrepor = Button(eixo_botao_sobrepor, "Sobrepor")
-
-    eixo_botao_sobrepor.set_visible(False)
-
-    todos_botoes = [botao_lancar, botao_sobrepor]
-
-    return {
-        "fig": fig,
-        "ax": ax,
-        "ax_tabela": ax_tabela,
-        "linha_trajetoria": linha_trajetoria,
-        "ponto_projetil": ponto_projetil,
-        "texto_resultados": texto_resultados,
-        "texto_erro": texto_erro,
-        "slider_v0": slider_v0,
-        "slider_theta": slider_theta,
-        "slider_y0": slider_y0,
-        "slider_g": slider_g,
-        "todos_sliders": todos_sliders,
-        "cores_originais": cores_originais,
-        "eixo_botao_sobrepor": eixo_botao_sobrepor,
-        "botao_lancar": botao_lancar,
-        "botao_sobrepor": botao_sobrepor,
-        "todos_botoes": todos_botoes,
-        # Estado mutável compartilhado entre as callbacks
-        "animacao_ativa": None,
-        "animando": False,
-        "modo_sobreposicao": False,
-        "lancamentos": [],
-        "ultimo_lancamento_normal": None,
-    }
+    ax.set_aspect("equal", adjustable="datalim")
+    fig.tight_layout()
+    return fig
 
 
-def atualizar_tabela(ctx):
-    """Redesenha a tabela comparativa com os lançamentos já sobrepostos."""
-    ax_tabela = ctx["ax_tabela"]
-    lancamentos = ctx["lancamentos"]
-
-    ax_tabela.clear()
-    ax_tabela.axis("off")
-
-    if not lancamentos:
-        ax_tabela.text(
-            0.5, 0.5, "Faça um lançamento e clique em\n\"Sobrepor\" para comparar",
-            ha="center", va="center", fontsize=9, color="gray",
-            transform=ax_tabela.transAxes
-        )
-        return
-
+def _tabela_comparativa():
+    ss = st.session_state
+    if not ss["lancamentos"]:
+        return None
     linhas = []
-    cores = []
-    for i, entrada in enumerate(lancamentos, start=1):
+    for i, entrada in enumerate(ss["lancamentos"], start=1):
         v0, theta_graus, y0, g = entrada["params"]
         t_voo, y_max, alcance = entrada["resultados"]
-        linhas.append([
-            str(i), f"{v0:.1f}", f"{theta_graus:.1f}", f"{y0:.1f}",
-            f"{g:.2f}", f"{alcance:.2f}", f"{y_max:.2f}", f"{t_voo:.2f}",
-        ])
-        cores.append(entrada["cor"])
-
-    tabela = ax_tabela.table(
-        cellText=linhas, colLabels=COLUNAS_TABELA, loc="center", cellLoc="center"
-    )
-    tabela.auto_set_font_size(False)
-    tabela.set_fontsize(8)
-    tabela.scale(1, 1.5)
-
-    # Colore a coluna "#" com a mesma cor da curva correspondente no gráfico
-    for i, cor in enumerate(cores, start=1):
-        celula = tabela[i, 0]
-        celula.set_facecolor(cor)
-        celula.get_text().set_color("white")
+        linhas.append({
+            "#": i,
+            "v0 (m/s)": round(v0, 1),
+            "θ (°)": round(theta_graus, 1),
+            "y0 (m)": round(y0, 1),
+            "g (m/s²)": round(g, 2),
+            "R (m)": round(alcance, 2),
+            "ymax (m)": round(y_max, 2),
+            "tvoo (s)": round(t_voo, 2),
+            "_cor": entrada["cor"],
+        })
+    return linhas
 
 
-def ajustar_eixos_lancamentos(ctx):
-    """Mantém uma escala comum para todos os lançamentos da comparação."""
-    ax = ctx["ax"]
-    lancamentos = ctx["lancamentos"]
+# ---------------------------------------------------------------------------
+# ANIMAÇÃO
+# ---------------------------------------------------------------------------
 
-    xs = np.concatenate([e["linha"].get_xdata() for e in lancamentos])
-    ys = np.concatenate([e["linha"].get_ydata() for e in lancamentos])
-    ax.set_xlim(0, max(xs.max() * 1.1, 1))
-    ax.set_ylim(0, max(ys.max() * 1.2, 1))
+def _animar_lancamento(placeholder_grafico, x, y, tempos, t_voo, cor):
+    """Roda a animação dentro de `placeholder_grafico`. Bloqueia o callback
+    pelo tempo de voo (limitado a DURACAO_MAXIMA_ANIM segundos)."""
+    # Fator de compressão para voos muito longos (não travar a UI)
+    fator = min(1.0, DURACAO_MAXIMA_ANIM / max(t_voo, 0.1))
+    duracao_anim = t_voo * fator
+
+    fps = FPS_ALVO
+    total_frames = max(2, int(duracao_anim * fps) + 1)
+    lancamento_ativo = {"x": x, "y": y, "cor": cor}
+
+    inicio = time.perf_counter()
+    for i in range(total_frames):
+        # Tempo "real" do projétil, comprimido pelo fator
+        decorrido_sim = (i / (total_frames - 1)) * t_voo
+        idx = min(np.searchsorted(tempos, decorrido_sim, side="right") - 1, len(x) - 1)
+        idx = max(0, idx)
+
+        fig = _desenhar_grafico(
+            ponto_animado=(x[idx], y[idx]),
+            lancamento_ativo=lancamento_ativo,
+        )
+        placeholder_grafico.pyplot(fig, use_container_width=True)
+        plt.close(fig)
+
+        # Espera o tempo de 1 frame para desacelerar até o fps alvo
+        if i < total_frames - 1:
+            alvo = inicio + (i + 1) / fps
+            espera = alvo - time.perf_counter()
+            if espera > 0:
+                time.sleep(espera)
 
 
-def adicionar_lancamento(ctx, x, y, params, resultados):
-    """Adiciona uma trajetória persistente à comparação e retorna seu ponto."""
-    ax = ctx["ax"]
-    lancamentos = ctx["lancamentos"]
+# ---------------------------------------------------------------------------
+# CALLBACKS
+# ---------------------------------------------------------------------------
 
-    cor = CORES_LANCAMENTOS[len(lancamentos) % len(CORES_LANCAMENTOS)]
-    nova_linha, = ax.plot(x, y, lw=2, color=cor, alpha=0.9)
-    novo_ponto, = ax.plot([], [], "o", color=cor, markersize=8)
-    lancamentos.append({
-        "linha": nova_linha,
-        "ponto": novo_ponto,
-        "params": params,
-        "resultados": resultados,
+def _on_slider_change():
+    ss = st.session_state
+    if (ss["modo_sobreposicao"]
+            and len(ss["lancamentos"]) >= MAX_SOBREPOSTOS):
+        _reiniciar_comparacao()
+
+
+def _lancar(placeholder_grafico):
+    """Callback do botão Lançar: anima o projétil e persiste o lançamento."""
+    ss = st.session_state
+    v0, theta, y0, g = ss["v0"], ss["theta"], ss["y0"], ss["g"]
+
+    valido, mensagem = entrada_valida(v0, theta, y0, g)
+    if not valido:
+        st.error(mensagem)
+        return
+
+    x, y, tempos = calcular_trajetoria(v0, theta, y0, g)
+    t_voo, y_max, alcance = calcular_resultados(v0, theta, y0, g)
+
+    # --- Decide a cor e o destino do lançamento ---
+    if ss["modo_sobreposicao"]:
+        if len(ss["lancamentos"]) >= MAX_SOBREPOSTOS:
+            _reiniciar_comparacao()
+        cor = CORES_LANCAMENTOS[len(ss["lancamentos"]) % len(CORES_LANCAMENTOS)]
+        destino = "sobreposicao"
+    else:
+        # Modo normal: substitui o lançamento exibido
+        ss["lancamentos"] = []
+        cor = CORES_LANCAMENTOS[0]
+        destino = "normal"
+
+    # --- Roda a animação ---
+    _animar_lancamento(placeholder_grafico, x, y, tempos, t_voo, cor)
+
+    # --- Persiste o resultado final ---
+    entrada = {
+        "x": x, "y": y,
+        "params": (v0, theta, y0, g),
+        "resultados": (t_voo, y_max, alcance),
         "cor": cor,
-    })
-    ajustar_eixos_lancamentos(ctx)
-    atualizar_tabela(ctx)
-    return novo_ponto
-
-
-def atualizar_grafico(ctx, event=None):
-    """Chamada sempre que um slider é alterado. Recalcula e redesenha a
-    curva de prévia + resultados numéricos."""
-    fig = ctx["fig"]
-    ax = ctx["ax"]
-    linha_trajetoria = ctx["linha_trajetoria"]
-    ponto_projetil = ctx["ponto_projetil"]
-    texto_resultados = ctx["texto_resultados"]
-    texto_erro = ctx["texto_erro"]
-
-    # Se a comparação já atingiu o limite de lançamentos sobrepostos, mexer
-    # em qualquer slider reinicia automaticamente o histórico — o usuário
-    # está sinalizando que quer configurar um novo lançamento do zero.
-    if (
-        not ctx["animando"]
-        and ctx["modo_sobreposicao"]
-        and len(ctx["lancamentos"]) >= MAX_SOBREPOSTOS
-    ):
-        reiniciar_comparacao(ctx)
-
-    v0 = ctx["slider_v0"].val
-    theta_graus = ctx["slider_theta"].val
-    y0 = ctx["slider_y0"].val
-    g = ctx["slider_g"].val
-
-    valido, mensagem = entrada_valida(v0, theta_graus, y0, g)
-    if not valido:
-        texto_erro.set_text(mensagem)
-        return
-    texto_erro.set_text("")
-
-    x, y, _ = calcular_trajetoria(v0, theta_graus, y0, g)
-    t_voo, y_max, alcance = calcular_resultados(v0, theta_graus, y0, g)
-
-    linha_trajetoria.set_data(x, y)
-    ponto_projetil.set_data([], [])  # limpa o ponto animado ao mudar parâmetros
-
-    if not ctx["modo_sobreposicao"]:
-        ax.set_xlim(0, max(x.max() * 1.1, 1))
-        ax.set_ylim(0, max(y.max() * 1.2, 1))
-
-    prefixo = "Próximo lançamento (prévia)\n" if ctx["modo_sobreposicao"] else ""
-    texto_resultados.set_text(
-        f"{prefixo}"
-        f"Alcance R = {alcance:.2f} m\n"
-        f"Altura máxima ymax = {y_max:.2f} m\n"
-        f"Tempo de voo = {t_voo:.2f} s"
-    )
-
-    fig.canvas.draw_idle()
-
-
-def travar_controles(ctx, travar):
-    """Habilita/desabilita sliders e botões enquanto uma animação estiver em
-    andamento, evitando cliques/alterações empilhadas."""
-    fig = ctx["fig"]
-    botao_lancar = ctx["botao_lancar"]
-
-    ativo = not travar
-    for slider, cor_original in zip(ctx["todos_sliders"], ctx["cores_originais"]):
-        slider.set_active(ativo)
-        slider.poly.set_facecolor(COR_DESABILITADO if travar else cor_original)
-
-    for botao in ctx["todos_botoes"]:
-        botao.set_active(ativo)
-
-    # Feedback visual simples de que os controles estão bloqueados
-    botao_lancar.label.set_text("Lançando..." if travar else "Lançar")
-    fig.canvas.draw_idle()
-
-
-def reiniciar_comparacao(ctx):
-    """Remove os lançamentos sobrepostos e volta ao estado de um único
-    lançamento por vez. Chamada automaticamente ao clicar em 'Lançar'
-    quando o limite de comparação (MAX_SOBREPOSTOS) já foi atingido."""
-    linha_trajetoria = ctx["linha_trajetoria"]
-    botao_sobrepor = ctx["botao_sobrepor"]
- 
-    for entrada in ctx["lancamentos"]:
-        entrada["linha"].remove()
-        entrada["ponto"].remove()
-    ctx["lancamentos"].clear()
-    ctx["ultimo_lancamento_normal"] = None
-    ctx["modo_sobreposicao"] = False
- 
-    botao_sobrepor.label.set_text("Sobrepor")
-    linha_trajetoria.set_color("steelblue")
-    linha_trajetoria.set_linestyle("-")
-    ctx["eixo_botao_sobrepor"].set_visible(False)
- 
-    atualizar_tabela(ctx)
- 
- 
-def lancar(ctx, event=None):
-    """Chamada pelo botão 'Lançar'. Anima o ponto percorrendo a trajetória já
-    calculada, na velocidade real (duração da animação = tempo de voo)."""
-    fig = ctx["fig"]
-    texto_erro = ctx["texto_erro"]
-    ponto_projetil = ctx["ponto_projetil"]
-
-    if ctx["animando"]:
-        return  # já existe uma animação em andamento, ignora o clique
-
-    v0 = ctx["slider_v0"].val
-    theta_graus = ctx["slider_theta"].val
-    y0 = ctx["slider_y0"].val
-    g = ctx["slider_g"].val
-
-    valido, mensagem = entrada_valida(v0, theta_graus, y0, g)
-    if not valido:
-        texto_erro.set_text(mensagem)
-        return
-
-    x, y, tempos = calcular_trajetoria(v0, theta_graus, y0, g)
-    t_voo, y_max, alcance = calcular_resultados(v0, theta_graus, y0, g)
-
-    ctx["animando"] = True
-    travar_controles(ctx, True)
-
-    if ctx["modo_sobreposicao"]:
-        ponto_ativo = adicionar_lancamento(
-            ctx, x, y, (v0, theta_graus, y0, g), (t_voo, y_max, alcance)
-        )
+    }
+    if destino == "sobreposicao":
+        ss["lancamentos"].append(entrada)
     else:
-        ponto_ativo = ponto_projetil
-        ctx["ultimo_lancamento_normal"] = {
-            "x": x.copy(),
-            "y": y.copy(),
-            "params": (v0, theta_graus, y0, g),
-            "resultados": (t_voo, y_max, alcance),
-        }
+        ss["ultimo_lancamento_normal"] = entrada
+        ss["lancamentos"] = [entrada]
 
-    # A posição é determinada pelo tempo realmente transcorrido, e não pela
-    # quantidade de quadros renderizados. Assim, atrasos da interface pulam
-    # quadros em vez de deixar o projétil artificialmente mais lento.
-    fps_alvo = 60
-    total_frames = max(2, int(np.ceil(t_voo * fps_alvo)) + 1)
-    inicio_animacao = time.perf_counter()
-
-    def frame_update(i):
-        decorrido = time.perf_counter() - inicio_animacao
-        if i == total_frames - 1:
-            decorrido = t_voo
-        indice = min(np.searchsorted(tempos, decorrido, side="right") - 1, len(x) - 1)
-        indice = max(0, indice)
-        ponto_ativo.set_data([x[indice]], [y[indice]])
-
-        if decorrido >= t_voo:
-            ctx["animando"] = False
-            if not ctx["modo_sobreposicao"]:
-                ctx["eixo_botao_sobrepor"].set_visible(True)
-            travar_controles(ctx, False)
-            # Para o timer da animação explicitamente. Sem isso, cada
-            # lançamento deixa uma conexão "draw_event" pendurada na
-            # figura, que vai se acumulando e deixando os lançamentos
-            # seguintes cada vez mais lentos (e o bloqueio, por
-            # consequência, parece nunca mais liberar corretamente).
-            if ctx["animacao_ativa"] is not None:
-                ctx["animacao_ativa"].event_source.stop()
-                ctx["animacao_ativa"] = None
-        return ponto_ativo,
-
-    ctx["animacao_ativa"] = FuncAnimation(
-        fig, frame_update, frames=total_frames, interval=1000 / fps_alvo,
-        blit=True, repeat=False
-    )
-    fig.canvas.draw_idle()
+    # Força o rerun para refletir o estado final + habilitar o botão Sobrepor
+    st.rerun()
 
 
-def alternar_sobreposicao(ctx, event=None):
-    """Chamada pelo botão 'Sobrepor'. Ativa o modo de comparação, no qual
-    o lançamento anterior e o próximo (limitado a MAX_SOBREPOSTOS) ficam
-    desenhados juntos, usando uma escala comum. Ao clicar em 'Lançar'
-    de novo depois de atingir o limite, a comparação é reiniciada
-    automaticamente (ver reiniciar_comparacao)."""
-    fig = ctx["fig"]
-    linha_trajetoria = ctx["linha_trajetoria"]
-    botao_sobrepor = ctx["botao_sobrepor"]
-
-    if ctx["animando"]:
+def _alternar_sobreposicao():
+    ss = st.session_state
+    if ss["ultimo_lancamento_normal"] is None:
+        st.warning("Faça um lançamento primeiro antes de comparar.")
         return
-    if ctx["ultimo_lancamento_normal"] is None:
+    if ss["modo_sobreposicao"] and ss["lancamentos"]:
         return
-    if ctx["modo_sobreposicao"] and ctx["lancamentos"]:
-        return
-
-    ctx["modo_sobreposicao"] = not ctx["modo_sobreposicao"]
-
-    if ctx["modo_sobreposicao"]:
-        # O lançamento feito antes do clique é a primeira referência da comparação.
-        primeiro = ctx["ultimo_lancamento_normal"]
-        primeiro_ponto = adicionar_lancamento(
-            ctx, primeiro["x"], primeiro["y"], primeiro["params"], primeiro["resultados"]
-        )
-        primeiro_ponto.set_data([primeiro["x"][-1]], [primeiro["y"][-1]])
-        botao_sobrepor.label.set_text("Sobrepor: ON")
-        linha_trajetoria.set_color("gray")
-        linha_trajetoria.set_linestyle("--")
-    else:
-        botao_sobrepor.label.set_text("Sobrepor")
-        linha_trajetoria.set_color("steelblue")
-        linha_trajetoria.set_linestyle("-")
-
-    atualizar_grafico(ctx)
-    fig.canvas.draw_idle()
+    ss["modo_sobreposicao"] = True
+    primeiro = ss["ultimo_lancamento_normal"]
+    ss["lancamentos"] = [{
+        "x": primeiro["x"], "y": primeiro["y"],
+        "params": primeiro["params"],
+        "resultados": primeiro["resultados"],
+        "cor": CORES_LANCAMENTOS[0],
+    }]
 
 
-def conectar_eventos(ctx):
-    """Conecta sliders e botões às funções de callback da interface."""
-    ctx["slider_v0"].on_changed(lambda val: atualizar_grafico(ctx))
-    ctx["slider_theta"].on_changed(lambda val: atualizar_grafico(ctx))
-    ctx["slider_y0"].on_changed(lambda val: atualizar_grafico(ctx))
-    ctx["slider_g"].on_changed(lambda val: atualizar_grafico(ctx))
-
-    ctx["botao_lancar"].on_clicked(lambda event: lancar(ctx))
-    ctx["botao_sobrepor"].on_clicked(lambda event: alternar_sobreposicao(ctx))
-
+# ---------------------------------------------------------------------------
+# PONTO DE ENTRADA
+# ---------------------------------------------------------------------------
 
 def iniciar_interface(v0_init=40.0, theta_init=45.0, y0_init=0.0, g_init=9.8):
-    """Ponto de entrada da interface gráfica: cria a figura, conecta os eventos
-    e exibe a janela."""
-    ctx = criar_figura(v0_init, theta_init, y0_init, g_init)
-    conectar_eventos(ctx)
-    atualizar_tabela(ctx)
-    atualizar_grafico(ctx)
-    plt.show()
+    st.set_page_config(page_title="Lançamento de Projétil", layout="wide")
+    st.title("🚀 Lançamento de Projétil")
+
+    _inicializar_estado(v0_init, theta_init, y0_init, g_init)
+    ss = st.session_state
+
+    col_esq, col_dir = st.columns([1, 2], gap="large")
+
+    with col_esq:
+        st.subheader("Parâmetros")
+        ss["v0"] = st.slider("v0 (m/s)", 5.0, 150.0, float(ss["v0"]),
+                             step=0.5, key="v0_slider", on_change=_on_slider_change)
+        ss["theta"] = st.slider("θ (graus)", 1.0, 89.0, float(ss["theta"]),
+                                step=0.5, key="theta_slider", on_change=_on_slider_change)
+        ss["y0"] = st.slider("y0 (m)", 0.0, 50.0, float(ss["y0"]),
+                             step=0.5, key="y0_slider", on_change=_on_slider_change)
+        ss["g"] = st.slider("g (m/s²)", 1.6, 24.8, float(ss["g"]),
+                            step=0.1, key="g_slider", on_change=_on_slider_change)
+
+        valido, mensagem = entrada_valida(ss["v0"], ss["theta"], ss["y0"], ss["g"])
+        if not valido:
+            st.error(mensagem)
+        else:
+            t_voo, y_max, alcance = calcular_resultados(
+                ss["v0"], ss["theta"], ss["y0"], ss["g"])
+            st.info(
+                f"**Alcance R** = {alcance:.2f} m  \n"
+                f"**Altura máxima ymax** = {y_max:.2f} m  \n"
+                f"**Tempo de voo** = {t_voo:.2f} s"
+            )
+
+        st.divider()
+
+    # O placeholder do gráfico precisa existir ANTES dos botões, para que o
+    # callback de _lancar possa desenhar nele. Fica na coluna da direita.
+    with col_dir:
+        st.subheader("Trajetória")
+        placeholder_grafico = st.empty()
+
+    # Agora os botões (na coluna esquerda) podem referenciar o placeholder
+    with col_esq:
+        b1, b2 = st.columns(2)
+        with b1:
+            st.button(
+                "🎯 Lançar",
+                on_click=_lancar,
+                args=(placeholder_grafico,),
+                use_container_width=True,
+                disabled=not valido,
+            )
+        with b2:
+            if ss["ultimo_lancamento_normal"] is not None or ss["modo_sobreposicao"]:
+                label = "🔀 Sobrepor: ON" if ss["modo_sobreposicao"] else "🔀 Sobrepor"
+                st.button(
+                    label, on_click=_alternar_sobreposicao,
+                    use_container_width=True,
+                    disabled=ss["modo_sobreposicao"] and bool(ss["lancamentos"]),
+                )
+
+        if ss["modo_sobreposicao"]:
+            st.caption(
+                f"Modo comparação: {len(ss['lancamentos'])}/{MAX_SOBREPOSTOS} "
+                "lançamentos. Mexer num slider após o limite reinicia a comparação."
+            )
+
+        if st.button("🔄 Resetar tudo", use_container_width=True):
+            _reiniciar_comparacao()
+            ss["v0"], ss["theta"], ss["y0"], ss["g"] = (
+                v0_init, theta_init, y0_init, g_init)
+            for k in ("v0_slider", "theta_slider", "y0_slider", "g_slider"):
+                ss.pop(k, None)
+            st.rerun()
+
+    # Desenho inicial (fora do callback): gráfico de prévia + tabela
+    fig = _desenhar_grafico()
+    placeholder_grafico.pyplot(fig, use_container_width=True)
+    plt.close(fig)
+
+    with col_dir:
+        st.subheader("Comparação de lançamentos")
+        linhas = _tabela_comparativa()
+        if linhas is None:
+            st.caption('Faça um lançamento e clique em "Sobrepor" para comparar.')
+        else:
+            df = pd.DataFrame(linhas).drop(columns=["_cor"])
+            emoji = {"crimson": "🟥", "darkorange": "🟧", "seagreen": "🟩",
+                     "purple": "🟪", "teal": "🟦", "goldenrod": "🟨"}
+            df["#"] = [
+                f"{emoji.get(linha['_cor'], '⬛')} {i}"
+                for i, linha in zip(df["#"], linhas)
+            ]
+            st.dataframe(df, use_container_width=True, hide_index=True)
