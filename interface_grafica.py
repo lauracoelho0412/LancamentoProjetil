@@ -17,8 +17,8 @@ from fisica import calcular_resultados, calcular_trajetoria, entrada_valida
 
 CORES_LANCAMENTOS = ["crimson", "darkorange", "seagreen", "purple", "teal", "goldenrod"]
 MAX_SOBREPOSTOS = 2
-FPS_ALVO = 30           # frames por segundo da animação
-DURACAO_MAXIMA_ANIM = 6.0  # segundos — limita animações muito longas
+FPS_ALVO = 30                   # frames por segundo da animação
+VELOCIDADES_ANIM = [1, 2, 5]    # multiplicadores de velocidade da animação
 
 
 # ---------------------------------------------------------------------------
@@ -34,6 +34,7 @@ def _inicializar_estado(v0_init, theta_init, y0_init, g_init):
     ss.setdefault("theta", theta_init)
     ss.setdefault("y0", y0_init)
     ss.setdefault("g", g_init)
+    ss.setdefault("vel_anim", 1)
 
 
 def _reiniciar_comparacao():
@@ -131,37 +132,40 @@ def _tabela_comparativa():
 # ANIMAÇÃO
 # ---------------------------------------------------------------------------
 
-def _animar_lancamento(placeholder_grafico, x, y, tempos, t_voo, cor):
-    """Roda a animação dentro de `placeholder_grafico`. Bloqueia o callback
-    pelo tempo de voo (limitado a DURACAO_MAXIMA_ANIM segundos)."""
-    # Fator de compressão para voos muito longos (não travar a UI)
-    fator = min(1.0, DURACAO_MAXIMA_ANIM / max(t_voo, 0.1))
-    duracao_anim = t_voo * fator
-
-    fps = FPS_ALVO
-    total_frames = max(2, int(duracao_anim * fps) + 1)
+def _animar_lancamento(placeholder_grafico, x, y, tempos, t_voo, cor,
+                       velocidade=1):
+    """Anima o projétil em tempo real: com velocidade 1x, a duração da
+    animação é igual ao tempo de voo calculado. Com velocidade N, dura
+    t_voo / N. Se a renderização atrasar, frames são pulados em vez de a
+    animação se alongar."""
     lancamento_ativo = {"x": x, "y": y, "cor": cor}
+    intervalo = 1.0 / FPS_ALVO
 
     inicio = time.perf_counter()
-    for i in range(total_frames):
-        # Tempo "real" do projétil, comprimido pelo fator
-        decorrido_sim = (i / (total_frames - 1)) * t_voo
-        idx = min(np.searchsorted(tempos, decorrido_sim, side="right") - 1, len(x) - 1)
-        idx = max(0, idx)
+    while True:
+        decorrido = (time.perf_counter() - inicio) * velocidade
+        terminou = decorrido >= t_voo
+        t_sim = t_voo if terminou else decorrido
+
+        # Posição interpolada no instante t_sim (movimento suave)
+        px = float(np.interp(t_sim, tempos, x))
+        py = float(np.interp(t_sim, tempos, y))
 
         fig = _desenhar_grafico(
-            ponto_animado=(x[idx], y[idx]),
+            ponto_animado=(px, py),
             lancamento_ativo=lancamento_ativo,
         )
         placeholder_grafico.pyplot(fig, use_container_width=True)
         plt.close(fig)
 
-        # Espera o tempo de 1 frame para desacelerar até o fps alvo
-        if i < total_frames - 1:
-            alvo = inicio + (i + 1) / fps
-            espera = alvo - time.perf_counter()
-            if espera > 0:
-                time.sleep(espera)
+        if terminou:
+            break
+
+        # Espera o resto do intervalo do frame (se sobrar tempo)
+        gasto = (time.perf_counter() - inicio) - decorrido / velocidade
+        espera = intervalo - gasto
+        if espera > 0:
+            time.sleep(espera)
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +205,9 @@ def _lancar(placeholder_grafico):
         destino = "normal"
 
     # --- Roda a animação ---
-    _animar_lancamento(placeholder_grafico, x, y, tempos, t_voo, cor)
+    velocidade = ss.get("vel_anim_slider", ss["vel_anim"])
+    _animar_lancamento(placeholder_grafico, x, y, tempos, t_voo, cor,
+                       velocidade=velocidade)
 
     # --- Persiste o resultado final ---
     entrada = {
@@ -273,6 +279,20 @@ def iniciar_interface(v0_init=40.0, theta_init=45.0, y0_init=0.0, g_init=9.8):
                 f"**Tempo de voo** = {t_voo:.2f} s"
             )
 
+        # --- Velocidade da animação (1x = tempo real, igual ao tempo de voo) ---
+        ss["vel_anim"] = st.select_slider(
+            "Velocidade da animação",
+            options=VELOCIDADES_ANIM,
+            value=ss["vel_anim"],
+            format_func=lambda v: f"{v}x",
+            key="vel_anim_slider",
+        )
+        if valido:
+            st.caption(
+                f"Duração da animação: {t_voo / ss['vel_anim']:.2f} s"
+                + (" (tempo real)" if ss["vel_anim"] == 1 else "")
+            )
+
         st.divider()
 
     # O placeholder do gráfico precisa existir ANTES dos botões, para que o
@@ -311,7 +331,9 @@ def iniciar_interface(v0_init=40.0, theta_init=45.0, y0_init=0.0, g_init=9.8):
             _reiniciar_comparacao()
             ss["v0"], ss["theta"], ss["y0"], ss["g"] = (
                 v0_init, theta_init, y0_init, g_init)
-            for k in ("v0_slider", "theta_slider", "y0_slider", "g_slider"):
+            ss["vel_anim"] = 1
+            for k in ("v0_slider", "theta_slider", "y0_slider", "g_slider",
+                      "vel_anim_slider"):
                 ss.pop(k, None)
             st.rerun()
 
